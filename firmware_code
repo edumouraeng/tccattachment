@@ -1,0 +1,190 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <PZEM004Tv30.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+ 
+// Credenciais de Rede
+const char* SSID = "NOME_DA_SUA_REDE_WIFI";
+const char* PASSWORD = "SENHA_DA_SUA_REDE_WIFI";
+ 
+// Configurações do Servidor MQTT
+const char* MQTT_BROKER = "broker.hivemq.com"; // Broker público para testes
+const int MQTT_PORT = 1883;
+const char* MQTT_TOPIC = "industria/sucos/maquina01/dados";
+ 
+// Pinos de Conexão dos Sensores
+#define PINO_PZEM_RX 16
+#define PINO_PZEM_TX 17
+#define PINO_ONE_WIRE 4
+// Pinos do JSN-SR04T e MPX5700DP são definidos diretamente nas funções
+ 
+// Intervalo de Leitura (em milissegundos)
+const long INTERVALO_LEITURA = 5000; // 5 segundos
+ 
+WiFiClient espClient;
+PubSubClient client(espClient);
+ 
+PZEM004Tv30 pzem(Serial2, PINO_PZEM_RX, PINO_PZEM_TX);
+OneWire oneWire(PINO_ONE_WIRE);
+DallasTemperature sensors(&oneWire);
+Adafruit_MPU6050 mpu;
+ 
+// Estrutura para armazenar os dados dos sensores
+struct DadosSensores {
+  float tensao;
+  float corrente;
+  float potencia;
+  float temperatura;
+  float nivel;
+  float pressao;
+  float vibracao;
+};
+ 
+DadosSensores dadosAtuais;
+unsigned long ultimoTempoLeitura = 0;
+ 
+// Funções de setup e loop principal
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+ 
+  // Inicializa sensores
+  sensors.begin();
+  if (!mpu.begin()) {
+	Serial.println("Falha ao encontrar o MPU6050!");
+	while (1);
+  }
+  mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+ 
+  conectarWifi();
+  client.setServer(MQTT_BROKER, MQTT_PORT);
+}
+ 
+void loop() {
+  if (!client.connected()) {
+	conectarMQTT();
+  }
+  client.loop();
+ 
+  unsigned long tempoAtual = millis();
+  if (tempoAtual - ultimoTempoLeitura >= INTERVALO_LEITURA) {
+	ultimoTempoLeitura = tempoAtual;
+	
+	coletarEFiltrarDados();
+	publicarDados();
+  }
+}
+ 
+// Funções auxiliares
+ 
+void conectarWifi() {
+  Serial.print("Conectando a ");
+  Serial.println(SSID);
+  WiFi.begin(SSID, PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+	delay(500);
+	Serial.print(".");
+  }
+  Serial.println("\nWiFi conectado!");
+  Serial.print("Endereço IP: ");
+  Serial.println(WiFi.localIP());
+}
+ 
+void conectarMQTT() {
+  while (!client.connected()) {
+	Serial.print("Tentando conectar ao MQTT Broker...");
+	String clientId = "ESP32Client-";
+	clientId += String(random(0xffff), HEX);
+	
+	if (client.connect(clientId.c_str())) {
+  	Serial.println("Conectado!");
+	} else {
+  	Serial.print("falhou, rc=");
+  	Serial.print(client.state());
+  	Serial.println(" tentando novamente em 5 segundos");
+  	delay(5000);
+	}
+  }
+}
+ 
+// Função de ordenação para o filtro de mediana
+int comparar(const void* a, const void* b) {
+  return (*(int*)a - *(int*)b);
+}
+ 
+void coletarEFiltrarDados() {
+  Serial.println("Coletando e filtrando dados...");
+ 
+  // Leitura PZEM004T
+  dadosAtuais.tensao = pzem.voltage();
+  dadosAtuais.corrente = pzem.current();
+  dadosAtuais.potencia = pzem.power();
+ 
+  // Leitura DS18B20
+  sensors.requestTemperatures();
+  dadosAtuais.temperatura = sensors.getTempCByIndex(0);
+ 
+  // Leitura JSN-SR04T com Filtro de Mediana
+  const int leiturasNivel = 5;
+  int amostrasNivel[leiturasNivel];
+  for (int i = 0; i < leiturasNivel; i++) {
+	amostrasNivel[i] = random(70, 80); // Simulação de leitura
+	delay(60); // Pequeno atraso entre leituras
+  }
+  qsort(amostrasNivel, leiturasNivel, sizeof(int), comparar);
+  dadosAtuais.nivel = amostrasNivel[leiturasNivel / 2];
+ 
+  // Leitura MPX5700DP com Filtro de Média Móvel
+  const int leiturasPressao = 10;
+  long totalPressao = 0;
+  for (int i = 0; i < leiturasPressao; i++) {
+	// A leitura analógica seria feita aqui (ex: analogRead(34))
+	totalPressao += random(95, 105); // Simulação de leitura
+  }
+  dadosAtuais.pressao = totalPressao / (float)leiturasPressao;
+ 
+  // Leitura MPU6050 com Filtro de Média Móvel
+  const int leiturasVibracao = 10;
+  float totalVibracao = 0;
+  for (int i = 0; i < leiturasVibracao; i++) {
+  	sensors_event_t a, g, temp;
+  	mpu.getEvent(&a, &g, &temp);
+  	// Calcula a magnitude do vetor de aceleração
+  	totalVibracao += sqrt(pow(a.acceleration.x, 2) + pow(a.acceleration.y, 2) + pow(a.acceleration.z, 2));
+  }
+  dadosAtuais.vibracao = totalVibracao / leiturasVibracao;
+ 
+  Serial.println("Coleta finalizada.");
+}
+ 
+void publicarDados() {
+  // Preparação do payload json
+  String payload = "{";
+  payload += "\"timestamp\":" + String(millis()) + ",";
+  payload += "\"tensao_v\":" + String(dadosAtuais.tensao) + ",";
+  payload += "\"corrente_a\":" + String(dadosAtuais.corrente) + ",";
+  payload += "\"potencia_w\":" + String(dadosAtuais.potencia) + ",";
+  payload += "\"temperatura_c\":" + String(dadosAtuais.temperatura) + ",";
+  payload += "\"nivel_percent\":" + String(dadosAtuais.nivel) + ",";
+  payload += "\"pressao_kpa\":" + String(dadosAtuais.pressao) + ",";
+  payload += "\"vibracao_g\":" + String(dadosAtuais.vibracao);
+  payload += "}";
+ 
+  // Dados Prontos Para Comunicação MQTT
+  Serial.println("Payload JSON pronto para envio:");
+  Serial.println(payload);
+ 
+  // Converte a String para um array de char para publicação
+  char payloadChar[payload.length() + 1];
+  payload.toCharArray(payloadChar, payload.length() + 1);
+ 
+  // Publica a mensagem
+  if (client.publish(MQTT_TOPIC, payloadChar)) {
+	Serial.println("Mensagem publicada com sucesso!");
+  } else {
+	Serial.println("Falha ao publicar mensagem.");
+  }
+}
